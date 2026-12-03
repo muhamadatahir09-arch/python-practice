@@ -25,10 +25,20 @@ LEET = {"a":"4","e":"3","i":"1","o":"0","s":"5","t":"7","g":"9","b":"8"}
 SUFFIX = ["", "123", "1234", "12345", "123456", "1", "12", "1234567", "0",
           "01", "07", "007", "69", "99", "111", "321", "!", "!!", "@", "_", "."]
 
+UA_LIST = [
+    # iPhone Safari — وەک ئەو براوزەرەی کوکییەکە لێی هاتووە
+    ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+     "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"),
+    # Android Chrome
+    ("Mozilla/5.0 (Linux; Android 13; SM-A013G) AppleWebKit/537.36 "
+     "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"),
+    # Windows Chrome
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+]
 UA_APP = ("Instagram 269.0.0.18.75 Android (30/11; 320dpi; 720x1467; samsung; "
           "SM-A013G; a3core; qcom; en_US; 440353357")
-UA_WEB = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+UA_WEB = UA_LIST[0]
 APP_ID = "936619743392459"
 WEB = "https://www.instagram.com"
 API = WEB + "/api/v1"
@@ -89,15 +99,30 @@ def tokens(txt, n=3):
             if len(w.strip("._-")) >= n and w.lower() not in STOP]
 
 
-def normalize_sid(raw):
-    """کوکییەکە پاک دەکاتەوە و ئەگەر پێویست بێت ئینکۆد دەکات."""
-    v = raw.strip().strip('"').strip("'")
-    if v.lower().startswith("sessionid="):
-        v = v.split("=", 1)[1]
-    v = v.split(";")[0].strip()
-    if "%3A" not in v and ":" in v:
-        v = quote(v, safe="")
-    return v
+COOKIE_KEYS = ("sessionid", "ds_user_id", "csrftoken", "mid", "ig_did")
+
+
+def parse_cookies(raw):
+    """کوکی تەواو یان تەنها sessionid وەردەگرێت."""
+    raw = raw.strip()
+    out = {}
+    if ";" in raw or "sessionid=" in raw:
+        for part in raw.replace("\n", ";").split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k in COOKIE_KEYS and v:
+                    out[k] = v
+    else:
+        v = raw.strip('"').strip("'").split(";")[0]
+        if v.lower().startswith("sessionid="):
+            v = v.split("=", 1)[1]
+        out["sessionid"] = v.strip()
+    sid = out.get("sessionid", "")
+    if "%3A" not in sid and ":" in sid:
+        sid = quote(sid, safe="")
+    out["sessionid"] = sid
+    return out
 
 
 # =========================================================================== #
@@ -112,17 +137,30 @@ class IGAuthError(IGError):
 class IG:
     """کلایەنتێکی بچووک بۆ private API بە کوکیی وێب."""
 
-    def __init__(self, sessionid, proxy=None):
+    def __init__(self, raw_cookie, proxy=None):
         self.proxy = proxy
         self.uid = None
         self.rank_token = None
         self.delay = (2, 6)
-        self.sid = normalize_sid(sessionid)
-        self.csrf = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=32))
+        self.cookies = parse_cookies(raw_cookie)
+        if not self.cookies.get("sessionid"):
+            raise IGError("sessionid نەدۆزرایەوە")
+        self.sid = self.cookies["sessionid"]
+
+        # ds_user_id لە بەشی یەکەمی sessionid دەردەهێنرێت
+        if not self.cookies.get("ds_user_id"):
+            pk = unquote(self.sid).split(":")[0]
+            if pk.isdigit():
+                self.cookies["ds_user_id"] = pk
+
+        self.csrf = self.cookies.get("csrftoken") or "".join(
+            random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=32))
+        self.cookies["csrftoken"] = self.csrf
+
         self.s = requests.Session()
-        self._cookies(self.sid)
+        self._cookies()
         self.s.headers.update({
-            "User-Agent": UA_WEB,
+            "User-Agent": UA_LIST[0],
             "X-IG-App-ID": APP_ID,
             "X-ASBD-ID": "129477",
             "X-IG-WWW-Claim": "0",
@@ -137,11 +175,14 @@ class IG:
             "Sec-Fetch-Dest": "empty",
         })
 
-    def _cookies(self, sid):
+    def _cookies(self, sid=None):
+        if sid:
+            self.sid = sid
+            self.cookies["sessionid"] = sid
         for c in list(self.s.cookies):
             self.s.cookies.clear(c.domain, c.path, c.name)
-        self.s.cookies.set("sessionid", sid, domain=".instagram.com")
-        self.s.cookies.set("csrftoken", self.csrf, domain=".instagram.com")
+        for k, v in self.cookies.items():
+            self.s.cookies.set(k, v, domain=".instagram.com")
 
     # ------------------------------------------------------------------ core --
     def _sleep(self):
@@ -160,30 +201,33 @@ class IG:
                 time.sleep(3 * (attempt + 1))
                 continue
 
-            body = r.text[:400]
+            body = r.text[:300]
+            html = ("text/html" in r.headers.get("content-type", "")
+                    or body.lstrip().startswith("<"))
+            login_page = "/accounts/login" in r.url or "loginForm" in body
+
+            if r.status_code in (401, 403) or '"login_required"' in body or html or login_page:
+                if _retry and "%3A" in self.sid:
+                    self._cookies(unquote(self.sid))
+                    return self._req(method, url, params, _retry=False)
+                if html or login_page:
+                    raise IGAuthError("session قبووڵ نەکرا (لاپەڕەی لۆگین/HTML)")
+                raise IGAuthError(f"session بەسەرچووە ({r.status_code})")
 
             if '"checkpoint_required"' in body:
                 raise IGError("checkpoint — لە براوزەرەکەت پشتڕاستی بکەرەوە")
-
-            if r.status_code in (401, 403) or '"login_required"' in body:
-                if _retry and "%3A" in self.sid:
-                    self.sid = unquote(self.sid)
-                    self._cookies(self.sid)
-                    return self._req(method, url, params, _retry=False)
-                raise IGAuthError(f"session بەسەرچووە ({r.status_code}: {body[:150]})")
-
             if r.status_code == 429:
                 last = IGError("rate limited (429)")
                 time.sleep(30 * (attempt + 1))
                 continue
             if r.status_code >= 400:
-                last = IGError(f"HTTP {r.status_code}: {body[:150]}")
+                last = IGError(f"HTTP {r.status_code}: {body[:120]}")
                 time.sleep(2 * (attempt + 1))
                 continue
             try:
                 return r.json()
             except ValueError:
-                raise IGError(f"وەڵامی JSON نادروست: {body[:150]}")
+                raise IGError(f"وەڵامی نادروست: {body[:120]}")
 
         raise last or IGError("سەرکەوتوو نەبوو")
 
@@ -193,20 +237,26 @@ class IG:
 
     # ------------------------------------------------------------- endpoints --
     def check_session(self):
-        """session پشتڕاست دەکاتەوە و زانیاری خۆت دەگەڕێنێتەوە."""
-        try:
-            u = self.get("/accounts/current_user/", {"edit": "true"})["user"]
-        except IGAuthError:
-            j = self.get(f"{WEB}/api/v1/users/web_profile_info/", {"username": "instagram"})
-            if not (j.get("data") or {}).get("user"):
-                raise
-            uid = self.s.cookies.get("ds_user_id")
-            if not uid:
-                raise IGAuthError("session بەسەرچووە (هیچ کوکییەکی دروست نییە)")
-            u = self.get(f"/users/{uid}/info/")["user"]
-        self.uid = u["pk"]
-        self.rank_token = f"{u['pk']}_{uuid.uuid4()}"
-        return SimpleNamespace(**u)
+        """بە سێ UA هەوڵ دەدات؛ session پشتڕاست دەکاتەوە."""
+        errs = []
+        for ua in UA_LIST:
+            self.s.headers["User-Agent"] = ua
+            try:
+                u = self.get("/accounts/current_user/", {"edit": "true"})["user"]
+            except IGError as e:
+                errs.append(str(e))
+                uid = self.cookies.get("ds_user_id")
+                if not uid:
+                    continue
+                try:
+                    u = self.get(f"/users/{uid}/info/")["user"]
+                except IGError as e2:
+                    errs.append(str(e2))
+                    continue
+            self.uid = u["pk"]
+            self.rank_token = f"{u['pk']}_{uuid.uuid4()}"
+            return SimpleNamespace(**u)
+        raise IGAuthError(" / ".join(dict.fromkeys(errs))[:280])
 
     def user_id_from_username(self, username):
         username = username.lstrip("@")
@@ -252,28 +302,28 @@ class App:
             dim("چۆن کوکی وەربگریت:")
             dim("  ١. لە براوزەرەکەت بچۆ ژوورەوەی instagram.com")
             dim("  ٢. F12 → Application → Cookies → https://www.instagram.com")
-            dim("  ٣. نرخی 'sessionid' کۆپی بکە (بە %3A یان بە : هەردووکیان دەگیرێت)")
+            dim("  ٣. باشتر: هەموو کوکییەکان بە یەک کاتدا کۆپی بکە")
+            dim("     (sessionid و ds_user_id و csrftoken) — تەنها sessionidـیش دەگیرێت")
             print()
-            sid = ask("sessionid")
+            sid = ask("کوکی")
             if not sid:
                 err("sessionid پێویستە")
                 return False
 
-        self.cl = IG(sid)
         try:
+            self.cl = IG(sid)
             me = self.cl.check_session()
         except IGAuthError as e:
             err(f"لۆگین سەرنەکەوت: {e}")
             if SESSION_FILE.exists():
                 SESSION_FILE.unlink()
                 dim("sessionـە پاشەکەوتکراوەکە سڕایەوە")
-            dim("کوکییەکە بە تەواوی کۆپی بکەرەوە — دەبێت بە '%3A' دەست پێ بکات و درێژ بێت")
             return False
         except IGError as e:
             err(f"لۆگین سەرنەکەوت: {e}")
             return False
 
-        SESSION_FILE.write_text(self.cl.sid)
+        SESSION_FILE.write_text("; ".join(f"{k}={v}" for k, v in self.cl.cookies.items()))
         try:
             os.chmod(SESSION_FILE, 0o600)
         except OSError:
