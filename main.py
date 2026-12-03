@@ -4,7 +4,7 @@ instagramlite — CLIـی interactive   (بەبێ instagrapi، تەنها reques
   python instagramlite.py
 """
 
-import json, os, random, re, sys, threading, time, unicodedata, uuid
+import getpass, json, os, random, re, sys, threading, time, unicodedata, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -68,6 +68,13 @@ def ask(prompt, default=None):
     return v
 
 
+def ask_pw(prompt="پاسس"):
+    try:
+        return getpass.getpass(f"  {prompt}: ")
+    except Exception:
+        return ask(prompt)
+
+
 def ask_int(prompt, default):
     while True:
         v = ask(prompt, str(default))
@@ -104,7 +111,7 @@ COOKIE_KEYS = ("sessionid", "ds_user_id", "csrftoken", "mid", "ig_did")
 
 def parse_cookies(raw):
     """کوکی تەواو یان تەنها sessionid وەردەگرێت."""
-    raw = raw.strip()
+    raw = (raw or "").strip()
     out = {}
     if ";" in raw or "sessionid=" in raw:
         for part in raw.replace("\n", ";").split(";"):
@@ -113,13 +120,13 @@ def parse_cookies(raw):
                 k, v = k.strip(), v.strip().strip('"').strip("'")
                 if k in COOKIE_KEYS and v:
                     out[k] = v
-    else:
+    elif raw:
         v = raw.strip('"').strip("'").split(";")[0]
         if v.lower().startswith("sessionid="):
             v = v.split("=", 1)[1]
         out["sessionid"] = v.strip()
     sid = out.get("sessionid", "")
-    if "%3A" not in sid and ":" in sid:
+    if sid and "%3A" not in sid and ":" in sid:
         sid = quote(sid, safe="")
     out["sessionid"] = sid
     return out
@@ -135,20 +142,18 @@ class IGAuthError(IGError):
 
 
 class IG:
-    """کلایەنتێکی بچووک بۆ private API بە کوکیی وێب."""
+    """کلایەنتێکی بچووک بۆ private API بە کوکی یان پاسس."""
 
-    def __init__(self, raw_cookie, proxy=None):
-        self.proxy = proxy
+    def __init__(self, raw_cookie=None, proxy=None):
+        self.proxy = proxy or os.environ.get("IG_PROXY") or None
         self.uid = None
         self.rank_token = None
         self.delay = (2, 6)
         self.cookies = parse_cookies(raw_cookie)
-        if not self.cookies.get("sessionid"):
-            raise IGError("sessionid نەدۆزرایەوە")
-        self.sid = self.cookies["sessionid"]
+        self.sid = self.cookies.get("sessionid", "")
 
         # ds_user_id لە بەشی یەکەمی sessionid دەردەهێنرێت
-        if not self.cookies.get("ds_user_id"):
+        if self.sid and not self.cookies.get("ds_user_id"):
             pk = unquote(self.sid).split(":")[0]
             if pk.isdigit():
                 self.cookies["ds_user_id"] = pk
@@ -182,18 +187,25 @@ class IG:
         for c in list(self.s.cookies):
             self.s.cookies.clear(c.domain, c.path, c.name)
         for k, v in self.cookies.items():
-            self.s.cookies.set(k, v, domain=".instagram.com")
+            if v:
+                self.s.cookies.set(k, v, domain=".instagram.com")
+
+    def cookie_string(self):
+        """کوکییەکانی ناو jar بۆ پاشەکەوتکردن."""
+        pairs = {c.name: c.value for c in self.s.cookies if c.name in COOKIE_KEYS}
+        return "; ".join(f"{k}={v}" for k, v in pairs.items())
 
     # ------------------------------------------------------------------ core --
     def _sleep(self):
         time.sleep(random.uniform(*self.delay))
 
-    def _req(self, method, url, params=None, _retry=True):
+    def _req(self, method, url, params=None, data=None, extra_headers=None, _retry=True):
         last = None
         for attempt in range(3):
             try:
                 r = self.s.request(
-                    method, url, params=params, timeout=30,
+                    method, url, params=params, data=data, headers=extra_headers,
+                    timeout=30,
                     proxies=({"http": self.proxy, "https": self.proxy} if self.proxy else None),
                 )
             except requests.RequestException as e:
@@ -209,7 +221,7 @@ class IG:
             if r.status_code in (401, 403) or '"login_required"' in body or html or login_page:
                 if _retry and "%3A" in self.sid:
                     self._cookies(unquote(self.sid))
-                    return self._req(method, url, params, _retry=False)
+                    return self._req(method, url, params, data, extra_headers, _retry=False)
                 if html or login_page:
                     raise IGAuthError("session قبووڵ نەکرا (لاپەڕەی لۆگین/HTML)")
                 raise IGAuthError(f"session بەسەرچووە ({r.status_code})")
@@ -234,6 +246,87 @@ class IG:
     def get(self, path, params=None):
         url = path if path.startswith("http") else API + path
         return self._req("GET", url, params)
+
+    # ------------------------------------------------------------------ login --
+    def _bootstrap(self):
+        """csrftoken و mid لە سێرڤەر وەردەگرێت."""
+        try:
+            r = self.s.get(WEB + "/", timeout=30,
+                           proxies=({"http": self.proxy, "https": self.proxy}
+                                    if self.proxy else None))
+        except requests.RequestException:
+            return
+        tok = self.s.cookies.get("csrftoken")
+        if tok:
+            self.csrf = tok
+            self.cookies["csrftoken"] = tok
+            self.s.headers["X-CSRFToken"] = tok
+
+    def password_login(self, user, pw):
+        """یوسەرنەیم یان ئیمەیل + پاسس. (OK | 2FA | CHALLENGE | BAD | UNKNOWN)"""
+        self._bootstrap()
+        payload = {
+            "username": user,
+            "enc_password": f"#PWD_INSTAGRAM_BROWSER:0:{int(time.time())}:{pw}",
+            "queryParams": "{}",
+            "optIntoOneTap": "false",
+            "stopDeletionNonce": "",
+            "trustedDeviceRecords": "{}",
+        }
+        hdr = {
+            "X-Instagram-AJAX": "1",
+            "X-CSRFToken": self.csrf,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": WEB + "/",
+            "Origin": WEB,
+        }
+        for url in (API + "/web/accounts/login/ajax/", API + "/web/accounts/login/"):
+            j = self._req("POST", url, data=payload, extra_headers=hdr)
+            if not isinstance(j, dict):
+                continue
+
+            info = j.get("two_factor_info") or {}
+            if j.get("two_factor_required"):
+                ident = info.get("two_factor_identifier") or j.get("two_factor_identifier")
+                return "2FA", ident
+
+            if j.get("authenticated") or j.get("user") is True:
+                return "OK", None
+
+            if j.get("challenge_required") or "challenge" in j:
+                ch = j.get("challenge") or {}
+                return "CHALLENGE", ch.get("url") or j.get("checkpoint_url")
+
+            msg = (j.get("message") or "").lower()
+            if j.get("invalid_credentials") or "password" in msg or "username" in msg:
+                return "BAD", j.get("message")
+
+            if j.get("checkpoint_url"):
+                return "CHALLENGE", j["checkpoint_url"]
+
+            return "UNKNOWN", j.get("message")
+
+        raise IGError("وەڵامی نەناسراو لە سێرڤەر")
+
+    def submit_2fa(self, user, ident, code):
+        hdr = {
+            "X-Instagram-AJAX": "1",
+            "X-CSRFToken": self.csrf,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": WEB + "/",
+            "Origin": WEB,
+        }
+        data = {"username": user, "verificationCode": code,
+                "identifier": ident, "queryParams": "{}"}
+        for url in (API + "/web/accounts/login/ajax/two_factor/",
+                    API + "/web/accounts/login/two_factor/"):
+            try:
+                j = self._req("POST", url, data=data, extra_headers=hdr)
+            except IGError:
+                continue
+            if isinstance(j, dict) and j.get("authenticated"):
+                return True
+        return False
 
     # ------------------------------------------------------------- endpoints --
     def check_session(self):
@@ -290,44 +383,103 @@ class App:
     # ---------------------------------------------------------------- login --
     def login(self):
         head("لۆگین")
-        sid = None
+
+        # ١) sessionـی پاشەکەوتکراو
         if SESSION_FILE.exists():
             old = SESSION_FILE.read_text().strip()
             dim("sessionـێکی پاشەکەوتکراو هەیە: " + old[:24] + "...")
             if ask_yes("بیبەکاربهێنمەوە؟"):
-                sid = old
+                return self._login_cookie(old)
 
-        if not sid:
+        # ٢) شێواز
+        print()
+        print("    " + cl("96", "1") + "  یوسەرنەیم / ئیمەیل + پاسس")
+        print("    " + cl("96", "2") + "  کوکی sessionid")
+        print()
+        mode = ask("شێواز", "1")
+
+        if mode == "2":
             print()
-            dim("چۆن کوکی وەربگریت:")
-            dim("  ١. لە براوزەرەکەت بچۆ ژوورەوەی instagram.com")
-            dim("  ٢. F12 → Application → Cookies → https://www.instagram.com")
-            dim("  ٣. باشتر: هەموو کوکییەکان بە یەک کاتدا کۆپی بکە")
-            dim("     (sessionid و ds_user_id و csrftoken) — تەنها sessionidـیش دەگیرێت")
+            dim("F12 → Application → Cookies → https://www.instagram.com")
+            dim("باشتر هەموو کوکییەکان بە یەک کاتدا کۆپی بکە")
             print()
-            sid = ask("کوکی")
-            if not sid:
+            ck = ask("کوکی")
+            if not ck:
                 err("sessionid پێویستە")
                 return False
+            return self._login_cookie(ck)
 
+        return self._login_password()
+
+    def _login_password(self):
+        user = ask("یوسەرنەیم یان ئیمەیل")
+        if not user:
+            err("پێویستە")
+            return False
+        pw = ask_pw()
+        if not pw:
+            err("پاسس پێویستە")
+            return False
+
+        self.cl = IG()
+        dim("چاوەڕوان بە...")
         try:
-            self.cl = IG(sid)
-            me = self.cl.check_session()
-        except IGAuthError as e:
+            res, extra = self.cl.password_login(user, pw)
+        except IGError as e:
+            err(f"لۆگین سەرنەکەوت: {e}")
+            return False
+
+        if res == "BAD":
+            err(f"یوسەرنەیم یان پاسس هەڵەیە ({extra})")
+            return False
+        if res == "CHALLENGE":
+            warn("ئینستاگرام پشتڕاستکردنەوەی پێویستە (challenge)")
+            if extra:
+                dim(str(extra))
+            dim("لە ئەپ یان براوزەر پشتڕاستی بکەرەوە، پاشان دووبارە لۆگین بکە")
+            return False
+        if res == "2FA":
+            code = ask("کۆدی 2FA")
+            if not code:
+                err("کۆد پێویستە")
+                return False
+            if not self.cl.submit_2fa(user, extra, code):
+                err("کۆدەکە دروست نەبوو")
+                return False
+        elif res != "OK":
+            err(f"وەڵامی نەناسراو: {extra}")
+            return False
+
+        return self._finish_login()
+
+    def _login_cookie(self, ck):
+        try:
+            self.cl = IG(ck)
+            return self._finish_login()
+        except IGError as e:
             err(f"لۆگین سەرنەکەوت: {e}")
             if SESSION_FILE.exists():
                 SESSION_FILE.unlink()
                 dim("sessionـە پاشەکەوتکراوەکە سڕایەوە")
             return False
+
+    def _finish_login(self):
+        try:
+            me = self.cl.check_session()
+        except IGAuthError as e:
+            err(f"session قبووڵ نەکرا: {e}")
+            return False
         except IGError as e:
-            err(f"لۆگین سەرنەکەوت: {e}")
+            err(f"پشکنین سەرنەکەوت: {e}")
             return False
 
-        SESSION_FILE.write_text("; ".join(f"{k}={v}" for k, v in self.cl.cookies.items()))
-        try:
-            os.chmod(SESSION_FILE, 0o600)
-        except OSError:
-            pass
+        cs = self.cl.cookie_string()
+        if "sessionid=" in cs:
+            SESSION_FILE.write_text(cs)
+            try:
+                os.chmod(SESSION_FILE, 0o600)
+            except OSError:
+                pass
         ok(f"لۆگین وەک @{me.username} ({me.follower_count} follower)")
         return True
 
@@ -687,7 +839,7 @@ class App:
             print("    " + cl("96", "3") + "  کراک")
             print("    " + cl("96", "4") + "  هەموو بە خۆکاری")
             print("    " + cl("96", "5") + "  ئەنجامەکان")
-            print("    " + cl("96", "6") + "  گۆڕینی session")
+            print("    " + cl("96", "6") + "  گۆڕینی هەژمار")
             print("    " + cl("96", "0") + "  دەرچوون")
             print()
             c = ask("هەڵبژاردە")
