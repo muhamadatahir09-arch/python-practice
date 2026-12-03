@@ -8,6 +8,7 @@ import json, os, random, re, sys, threading, time, unicodedata, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -23,11 +24,14 @@ STOP = {"the","and","of","for","with","from","this","that","you","your","are",
 LEET = {"a":"4","e":"3","i":"1","o":"0","s":"5","t":"7","g":"9","b":"8"}
 SUFFIX = ["", "123", "1234", "12345", "123456", "1", "12", "1234567", "0",
           "01", "07", "007", "69", "99", "111", "321", "!", "!!", "@", "_", "."]
-UA = ("Instagram 269.0.0.18.75 Android (30/11; 320dpi; 720x1467; samsung; "
-      "SM-A013G; a3core; qcom; en_US; 440353357")
+
+UA_APP = ("Instagram 269.0.0.18.75 Android (30/11; 320dpi; 720x1467; samsung; "
+          "SM-A013G; a3core; qcom; en_US; 440353357")
+UA_WEB = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 APP_ID = "936619743392459"
-API = "https://i.instagram.com/api/v1"
 WEB = "https://www.instagram.com"
+API = WEB + "/api/v1"
 
 C = sys.stdout.isatty()
 def cl(c, s): return f"\033[{c}m{s}\033[0m" if C else s
@@ -85,44 +89,65 @@ def tokens(txt, n=3):
             if len(w.strip("._-")) >= n and w.lower() not in STOP]
 
 
+def normalize_sid(raw):
+    """کوکییەکە پاک دەکاتەوە و ئەگەر پێویست بێت ئینکۆد دەکات."""
+    v = raw.strip().strip('"').strip("'")
+    if v.lower().startswith("sessionid="):
+        v = v.split("=", 1)[1]
+    v = v.split(";")[0].strip()
+    if "%3A" not in v and ":" in v:
+        v = quote(v, safe="")
+    return v
+
+
 # =========================================================================== #
 class IGError(Exception):
     pass
 
 
+class IGAuthError(IGError):
+    pass
+
+
 class IG:
-    """کلایەنتێکی زۆر بچووک بۆ private API ـی ئینستاگرام."""
+    """کلایەنتێکی بچووک بۆ private API بە کوکیی وێب."""
 
     def __init__(self, sessionid, proxy=None):
         self.proxy = proxy
         self.uid = None
         self.rank_token = None
         self.delay = (2, 6)
+        self.sid = normalize_sid(sessionid)
         self.csrf = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=32))
         self.s = requests.Session()
-        self.s.cookies.set("sessionid", sessionid, domain=".instagram.com")
-        self.s.cookies.set("csrftoken", self.csrf, domain=".instagram.com")
+        self._cookies(self.sid)
         self.s.headers.update({
-            "User-Agent": UA,
+            "User-Agent": UA_WEB,
             "X-IG-App-ID": APP_ID,
-            "X-IG-Capabilities": "3brTvx0=",
-            "X-IG-Connection-Type": "WIFI",
-            "X-IG-Bandwidth-TotalBytes-B": "0",
-            "X-IG-Bandwidth-TotalTime-MS": "0",
-            "X-IG-Connection-Speed": "-1kbps",
-            "Accept": "*/*",
-            "Accept-Language": "en-US",
+            "X-ASBD-ID": "129477",
+            "X-IG-WWW-Claim": "0",
             "X-CSRFToken": self.csrf,
             "X-Requested-With": "XMLHttpRequest",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
             "Origin": WEB,
             "Referer": WEB + "/",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
         })
+
+    def _cookies(self, sid):
+        for c in list(self.s.cookies):
+            self.s.cookies.clear(c.domain, c.path, c.name)
+        self.s.cookies.set("sessionid", sid, domain=".instagram.com")
+        self.s.cookies.set("csrftoken", self.csrf, domain=".instagram.com")
 
     # ------------------------------------------------------------------ core --
     def _sleep(self):
         time.sleep(random.uniform(*self.delay))
 
-    def _req(self, method, url, params=None):
+    def _req(self, method, url, params=None, _retry=True):
         last = None
         for attempt in range(3):
             try:
@@ -135,23 +160,30 @@ class IG:
                 time.sleep(3 * (attempt + 1))
                 continue
 
-            body = r.text[:600]
+            body = r.text[:400]
+
             if '"checkpoint_required"' in body:
                 raise IGError("checkpoint — لە براوزەرەکەت پشتڕاستی بکەرەوە")
+
             if r.status_code in (401, 403) or '"login_required"' in body:
-                raise IGError("session بەسەرچووە — دووبارە لۆگین بکە")
+                if _retry and "%3A" in self.sid:
+                    self.sid = unquote(self.sid)
+                    self._cookies(self.sid)
+                    return self._req(method, url, params, _retry=False)
+                raise IGAuthError(f"session بەسەرچووە ({r.status_code}: {body[:150]})")
+
             if r.status_code == 429:
                 last = IGError("rate limited (429)")
                 time.sleep(30 * (attempt + 1))
                 continue
             if r.status_code >= 400:
-                last = IGError(f"HTTP {r.status_code}")
+                last = IGError(f"HTTP {r.status_code}: {body[:150]}")
                 time.sleep(2 * (attempt + 1))
                 continue
             try:
                 return r.json()
             except ValueError:
-                raise IGError("وەڵامی JSON نادروست")
+                raise IGError(f"وەڵامی JSON نادروست: {body[:150]}")
 
         raise last or IGError("سەرکەوتوو نەبوو")
 
@@ -160,8 +192,18 @@ class IG:
         return self._req("GET", url, params)
 
     # ------------------------------------------------------------- endpoints --
-    def account_info(self):
-        u = self.get("/accounts/current_user/", {"edit": "true"})["user"]
+    def check_session(self):
+        """session پشتڕاست دەکاتەوە و زانیاری خۆت دەگەڕێنێتەوە."""
+        try:
+            u = self.get("/accounts/current_user/", {"edit": "true"})["user"]
+        except IGAuthError:
+            j = self.get(f"{WEB}/api/v1/users/web_profile_info/", {"username": "instagram"})
+            if not (j.get("data") or {}).get("user"):
+                raise
+            uid = self.s.cookies.get("ds_user_id")
+            if not uid:
+                raise IGAuthError("session بەسەرچووە (هیچ کوکییەکی دروست نییە)")
+            u = self.get(f"/users/{uid}/info/")["user"]
         self.uid = u["pk"]
         self.rank_token = f"{u['pk']}_{uuid.uuid4()}"
         return SimpleNamespace(**u)
@@ -210,7 +252,7 @@ class App:
             dim("چۆن کوکی وەربگریت:")
             dim("  ١. لە براوزەرەکەت بچۆ ژوورەوەی instagram.com")
             dim("  ٢. F12 → Application → Cookies → https://www.instagram.com")
-            dim("  ٣. نرخی 'sessionid' کۆپی بکە")
+            dim("  ٣. نرخی 'sessionid' کۆپی بکە (بە %3A یان بە : هەردووکیان دەگیرێت)")
             print()
             sid = ask("sessionid")
             if not sid:
@@ -219,18 +261,19 @@ class App:
 
         self.cl = IG(sid)
         try:
-            me = self.cl.account_info()
-        except IGError as e:
+            me = self.cl.check_session()
+        except IGAuthError as e:
             err(f"لۆگین سەرنەکەوت: {e}")
             if SESSION_FILE.exists():
                 SESSION_FILE.unlink()
                 dim("sessionـە پاشەکەوتکراوەکە سڕایەوە")
+            dim("کوکییەکە بە تەواوی کۆپی بکەرەوە — دەبێت بە '%3A' دەست پێ بکات و درێژ بێت")
             return False
-        except Exception as e:
-            err(f"لۆگین سەرنەکەوت: {type(e).__name__}")
+        except IGError as e:
+            err(f"لۆگین سەرنەکەوت: {e}")
             return False
 
-        SESSION_FILE.write_text(sid)
+        SESSION_FILE.write_text(self.cl.sid)
         try:
             os.chmod(SESSION_FILE, 0o600)
         except OSError:
@@ -463,14 +506,14 @@ class App:
     def try_login(self, pw, proxy, device, guid):
         s = requests.Session()
         s.headers.update({
-            "User-Agent": UA, "X-IG-App-ID": APP_ID,
+            "User-Agent": UA_APP, "X-IG-App-ID": APP_ID,
             "X-IG-Capabilities": "3brTvx0=", "X-IG-Connection-Type": "WIFI",
             "Accept-Language": "en-US",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         })
         if proxy:
             s.proxies = {"http": proxy, "https": proxy}
-        r = s.post(f"{API}/accounts/login/", timeout=30, data={
+        r = s.post("https://i.instagram.com/api/v1/accounts/login/", timeout=30, data={
             "username": self.target,
             "enc_password": f"#PWD_INSTAGRAM_BROWSER:0:{int(time.time())}:{pw}",
             "device_id": device, "guid": guid, "login_attempt_count": 0,
